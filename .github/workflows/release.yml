@@ -1,0 +1,63 @@
+# .github/workflows/release.yml
+name: Release Windows DLL
+
+on:
+  push:
+    tags: ["v**"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - { arch: x64, configure: vs2022-x64, build: x64-release }
+          - { arch: x86, configure: vs2022-x86, build: x86-release }
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.configure }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.build }}
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "package/FileDlgRecursive-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force "$out/include", "$out/bin", "$out/demo" | Out-Null
+
+          # 头文件 + 导入库（给使用者链接用）
+          Copy-Item "include/FileDlgRecursive.h" "$out/include/"
+          Copy-Item "build/${{ matrix.arch }}/Release/FileDlgRecursive.lib" "$out/bin/"
+
+          # DLL + demo 可执行文件
+          Copy-Item "build/${{ matrix.arch }}/Release/FileDlgRecursive.dll" "$out/bin/"
+          Copy-Item "build/${{ matrix.arch }}/Release/FileDlgDemo.exe" "$out/demo/"
+          Copy-Item "demo/demo.cpp" "$out/demo/"
+
+          $zip = "FileDlgRecursive-${{ matrix.arch }}-windows.zip"
+          Compress-Archive -Path "$out/*" -DestinationPath $zip
+
+          # SHA256 校验和
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -Encoding ascii "$zip.sha256"
+          Get-Content "$zip.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FileDlgRecursive-${{ matrix.arch }}-windows
+          path: |
+            FileDlgRecursive-${{ matrix.arch }}-windows.zip
+            FileDlgRecursive-${{ matrix.arch }}-windows.zip.sha256
+
+      - name: Upload to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            FileDlgRecursive-${{ matrix.arch }}-windows.zip
+            FileDlgRecursive-${{ matrix.arch }}-windows.zip.sha256

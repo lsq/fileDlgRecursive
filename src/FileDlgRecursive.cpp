@@ -9,6 +9,7 @@
 #define FDR_BUILD_DLL
 #include <windows.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <commctrl.h>
 #include <process.h>
 #include <new>            // 仅用 placement new（头文件内联，不引入运行库依赖）
@@ -161,6 +162,47 @@ static HRESULT ExpandList(const PathList& in, bool expand, PathList& out) {
 }
 
 // ===================================================================
+//  读取对话框当前选择
+//  GetSelectedItems 在文件+文件夹混选时可能只给出焦点项，所以同时读取
+//  视图控件本身的选择（IFolderView2::GetSelection），再合并去重。
+// ===================================================================
+// 取得对话框内文件列表视图的全部选中项。失败时 out 为空。
+static void GetViewSelection(IFileOpenDialog* dlg, ComPtr<IShellItemArray>& out) {
+    // SID_STopLevelBrowser = {4C96BE40-915C-11CF-99D3-00AA004AE837}
+    static const GUID kSidTopLevelBrowser =
+        { 0x4C96BE40, 0x915C, 0x11CF, { 0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37 } };
+
+    ComPtr<IServiceProvider> sp;
+    if (FAILED(dlg->QueryInterface(IID_PPV_ARGS(sp.Put())))) return;
+    ComPtr<IShellBrowser> sb;
+    if (FAILED(sp->QueryService(kSidTopLevelBrowser, IID_PPV_ARGS(sb.Put())))) return;
+    ComPtr<IShellView> sv;
+    if (FAILED(sb->QueryActiveShellView(sv.Put()))) return;
+    ComPtr<IFolderView2> fv;
+    if (FAILED(sv->QueryInterface(IID_PPV_ARGS(fv.Put())))) return;
+    fv->GetSelection(FALSE, out.Put());
+}
+
+// 把数组里的文件系统路径加入 paths（自动去重）。返回 false 表示内存不足。
+static bool AddItems(IShellItemArray* arr, PathList& paths, bool& hasDir, unsigned& seen) {
+    seen = 0;
+    DWORD n = 0;
+    if (!arr || FAILED(arr->GetCount(&n))) return true;
+    for (DWORD i = 0; i < n; ++i) {
+        ComPtr<IShellItem> it;
+        if (FAILED(arr->GetItemAt(i, it.Put()))) continue;
+        CoStr s;
+        if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, s.Put())) && s.p) {
+            ++seen;
+            const size_t len = wcslen(s.p);
+            if (IsDirectory(s.p, len)) hasDir = true;
+            if (paths.Add(s.p, len) == PathList::kOom) return false;
+        }
+    }
+    return true;
+}
+
+// ===================================================================
 //  对话框事件 + 子类化（逻辑与已验证的版本一致）
 // ===================================================================
 static const UINT_PTR kSubclassId = 0x46445201;   // FDR\1
@@ -232,23 +274,22 @@ public:
 
     bool OnOpenClicked() {
         if (!m_dlg) return false;
-        ComPtr<IShellItemArray> arr;
-        if (FAILED(m_dlg->GetSelectedItems(arr.Put())) || !arr) return false;
 
-        DWORD n = 0;
-        arr->GetCount(&n);
+        ComPtr<IShellItemArray> viewSel, dlgSel;
+        GetViewSelection(m_dlg, viewSel);          // 视图里高亮的全部项
+        m_dlg->GetSelectedItems(dlgSel.Put());     // 对话框报告的选择（作为补充）
+
         PathList paths;
         bool hasDir = false;
-        for (DWORD i = 0; i < n; ++i) {
-            ComPtr<IShellItem> it;
-            if (FAILED(arr->GetItemAt(i, it.Put()))) continue;
-            CoStr s;
-            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, s.Put())) && s.p) {
-                const size_t len = wcslen(s.p);
-                if (IsDirectory(s.p, len)) hasDir = true;
-                if (paths.Add(s.p, len) == PathList::kOom) return false;
-            }
-        }
+        unsigned nView = 0, nDlg = 0;
+        if (!AddItems(viewSel.Get(), paths, hasDir, nView)) return false;
+        if (!AddItems(dlgSel.Get(), paths, hasDir, nDlg)) return false;
+
+        wchar_t lg[128];
+        wsprintfW(lg, L"[FDR] selection: view=%u dialog=%u merged=%u hasDir=%d\n",
+                  nView, nDlg, (unsigned)paths.Count(), hasDir ? 1 : 0);
+        OutputDebugStringW(lg);
+
         if (!hasDir) return false;                 // 纯文件：走系统默认流程
 
         m_picked.Swap(paths);
